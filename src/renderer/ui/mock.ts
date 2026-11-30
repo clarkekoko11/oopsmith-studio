@@ -1,5 +1,5 @@
 // A stand-in for the Electron bridge so the office can be opened in a plain browser for previews/tests.
-import { crewNames, type AgentEvent, type AgentId, type AgentInfo, type BacklogCard, type ChatItem, type PlanEntry, type PlanState, type Settings, type StudioApi, type TeamConfig, type TeamId } from '../../shared/types';
+import { crewNames, type AgentEvent, type AssistantEvent, type AgentId, type AgentInfo, type BacklogCard, type ChatItem, type PlanEntry, type PlanState, type Settings, type StudioApi, type TeamConfig, type TeamId } from '../../shared/types';
 
 export function mockApi(): StudioApi {
   const listeners: ((e: AgentEvent) => void)[] = [];
@@ -26,6 +26,8 @@ export function mockApi(): StudioApi {
   const extra = Number(new URLSearchParams(location.search).get('teams') ?? '1') - 1;
   for (let i = 0; i < extra; i++) settings.teams.push({ id: `team-${i + 2}`, name: ['Team Two', 'Team Three', 'Team Four'][i], crew: i + 1, toolkitRepo: settings.toolkitRepo, toolkitPath: settings.toolkitPath });
   const teamsCbs: ((t: TeamConfig[]) => void)[] = [];
+  const dotHist: ChatItem[] = [];
+  const dotCbs: ((e: AssistantEvent) => void)[] = [];
   const teamList = (): TeamConfig[] => [{ id: 'main', name: settings.mainTeamName, toolkitRepo: settings.toolkitRepo, toolkitPath: settings.toolkitPath }, ...settings.teams];
   const agentsOf = (team: TeamId): AgentInfo[] => {
     if (team === 'main') return agents;
@@ -49,6 +51,22 @@ export function mockApi(): StudioApi {
   return {
     getAgents: async (t) => agentsOf(t),
     listTeams: async () => teamList(),
+    // Dot, the studio assistant: answers with a canned status report in the preview
+    assistantGet: async () => ({ name: 'Dot', status: 'idle', history: dotHist }),
+    assistantAsk: async (text: string) => {
+      const u = { kind: 'user' as const, id: `u${Date.now()}`, text, at: Date.now() };
+      dotHist.push(u);
+      for (const cb of dotCbs) { cb({ type: 'upsert', item: u }); cb({ type: 'status', status: 'working', activity: 'looking around the studio…' }); }
+      setTimeout(() => {
+        const a = { kind: 'agent' as const, id: `a${Date.now()}`, at: Date.now(), text: "Mostly smooth. **2 Shorts are moving, 1 needs you.**\n\n- **RS-0004** (Team Two) is ready to render; the graphics card is free, so it starts within a minute.\n- **RS-0005** (Team Three) is in review with Owl.\n- **RS-0001** (Team Oopsmith) is stuck at *Delivered*: open it on the Review screen and press **Approve** or **Request changes**.\n\nNext upload: RS-0004 on Mon 6:00 PM (New York)." };
+        dotHist.push(a);
+        for (const cb of dotCbs) { cb({ type: 'upsert', item: a }); cb({ type: 'status', status: 'idle' }); }
+      }, 700);
+      return true;
+    },
+    assistantStop: async () => {},
+    assistantNew: async () => { dotHist.length = 0; for (const cb of dotCbs) cb({ type: 'reset' }); },
+    onAssistant: (cb) => { dotCbs.push(cb); return () => {}; },
     addTeam: async (name, repo) => {
       if (teamList().length >= 4) return { ok: false, message: 'Up to 4 teams fit in the studio.' };
       const team = { id: `t${Date.now()}`, name, toolkitRepo: repo, toolkitPath: `C:\\Users\\you\\OopsmithStudio\\teams\\${name}` };

@@ -345,6 +345,12 @@ export interface StudioApi {
   newChat(team: TeamId, agent: AgentId): Promise<void>;
   answerPermission(team: TeamId, agent: AgentId, id: string, allow: boolean): Promise<void>;
   onEvent(cb: (e: AgentEvent) => void): () => void;
+  /** Dot, the studio assistant (one for the whole studio) */
+  assistantGet(): Promise<{ name: string; status: 'idle' | 'working' | 'error'; activity?: string; history: ChatItem[] }>;
+  assistantAsk(text: string): Promise<boolean>;
+  assistantStop(): Promise<void>;
+  assistantNew(): Promise<void>;
+  onAssistant(cb: (e: AssistantEvent) => void): () => void;
 
   getAccount(): Promise<AccountState>;
   recheckAccount(): Promise<AccountState>;
@@ -410,3 +416,8 @@ export interface StudioApi {
   /** settings changed outside the window (e.g. Autopilot from the tray menu) */
   onSettingsChanged(cb: () => void): () => void;
 }
+
+export type AssistantEvent =
+  | { type: 'upsert'; item: ChatItem }
+  | { type: 'status'; status: 'idle' | 'working' | 'error'; activity?: string }
+  | { type: 'reset' };

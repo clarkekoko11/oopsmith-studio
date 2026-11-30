@@ -26,7 +26,8 @@ import { detectRenderReady, outputDir, renderBusy, setOutputDir, setupRendering,
 import { basename } from 'node:path';
 import { cloneToolkit, commitAndPush, pullToolkit } from './git';
 import { claudeExecutable } from './sdk';
-import { AgentManager } from './agents';
+import { AgentManager, readJournal } from './agents';
+import { Assistant, ASSISTANT_NAME } from './assistant';
 import { inside } from './permissions';
 import { loadSettings, saveSettings, setGeminiKey, testGeminiKey } from './settings';
 import { addTeam, crewOf, listTeams, removeTeam, renameTeam, setTeamPath, setTeamRepo, settingsFor, teamsOnToolkit, uniqueToolkits } from './teams';
@@ -159,7 +160,7 @@ function ownerOf(team: TeamId, m: { team?: string }): TeamId {
 }
 
 // ---------------- registries of every toolkit (for the weekly plan, quota and milestones)
-type RegShort = { id: string; team?: string; status?: string; title?: string; topic?: string; publish_at?: string; file?: string; version?: number };
+type RegShort = { id: string; team?: string; status?: string; error?: string; title?: string; topic?: string; publish_at?: string; file?: string; version?: number };
 function registryOf(team: TeamId): Record<string, RegShort> {
   try { return JSON.parse(readFileSync(join(settingsFor(team).toolkitPath, 'shorts', 'registry.json'), 'utf8')).shorts ?? {}; } catch { return {}; }
 }
@@ -228,6 +229,88 @@ async function onPipelineEvent(team: TeamId, e: PipelineEvent) {
     void notify(`${e.id}: publishing failed`, `${pre}${e.text}`, 'urgent');
   }
 }
+
+// ---------------- Dot, the studio assistant: a fresh picture of the whole studio for every question
+const ago = (ms: number) => { const m = Math.round((Date.now() - ms) / 60_000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
+const stamp = (ms: number) => new Date(ms).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+function studioSnapshot(): string {
+  const s = loadSettings();
+  const teams = listTeams();
+  const out: string[] = [];
+  out.push(`Now: ${stamp(Date.now())} (owner's PC time). App version ${app.getVersion()}.`);
+  out.push(`Autopilot: ${s.autopilot ? 'ON' : 'OFF (Shorts only move on when the owner presses "Send on")'}. Daily run: ${/^\d{1,2}:\d{2}$/.test(s.dailyTime) ? s.dailyTime : 'off'}, last ran ${s.lastDailyRun || 'never'}. "Make today's Short" runs ${s.runAllTeams && teams.length > 1 ? 'every team' : 'one team'}.`);
+  out.push(`Publishing: ${s.publishVia === 'manual' ? 'manual (approved Shorts are filed into Week folders; the owner uploads and presses "Mark as posted")' : s.publishVia === 'buffer' ? `through Buffer (video host: ${s.mediaHost === 'r2' ? 'Cloudflare R2' : 'Cloudinary'})` : 'YouTube direct'}${publishSetupMissing(s) ? `. Setup missing: ${publishSetupMissing(s)}` : ''}. Rendering ${s.renderReady ? 'is set up' : 'is NOT set up yet'}; the graphics card is ${renderBusy() ? 'rendering right now' : 'free'}.`);
+  out.push(`Posting days: ${s.postingDays.join(', ')} (audience time zone ${s.audienceTimezone}). Weekly quota ${s.postingDays.length}. Shorts in production across all teams: ${inProduction()}. Posted so far: ${postedCount()}.`);
+  const acct = account.checked ? (account.signedIn ? `signed in${account.email ? ` as ${account.email}` : ''}` : 'NOT signed in') : 'not checked yet';
+  out.push(`Claude account (main): ${acct}.`);
+  for (const t of teams) {
+    const c = crews.get(t.id);
+    if (!c) continue;
+    const names = crewNames(crewOf(t.id));
+    out.push('', `## ${t.name}${t.id === MAIN_TEAM ? ' (main team)' : ''}`);
+    const prof = teamProfile(t.id);
+    const u = lastUsage(prof);
+    out.push(`Claude account: ${prof ? profileName(prof) : 'the main login'}${u?.utilization !== undefined ? `, plan at ${Math.round(u.utilization * 100)}%${u.resetsAt ? ` (resets ${stamp(resetMs(u.resetsAt)!)})` : ''}` : ''}.${pausedReason(t.id, teams) ? ` PAUSED: ${pausedReason(t.id, teams)}` : ''}`);
+    for (const a of c.agents.list()) {
+      if (a.status === 'offline') continue;
+      const work = c.agents.currentWork(a.id);
+      out.push(`- ${names[a.id]} (${a.role}): ${a.status}${a.activity && a.status !== 'idle' ? ` · ${a.activity}` : ''}${work ? ` · on ${work}` : ''}`);
+    }
+    const reg = Object.values(registryOf(t.id)).filter((m) => ownerOf(t.id, m) === t.id).sort((a, b) => b.id.localeCompare(a.id));
+    const usage = allUsage(t.id);
+    const active = reg.filter((m) => !/^(published|published_manual)$/.test(m.status ?? ''));
+    const done = reg.filter((m) => /^(published|published_manual)$/.test(m.status ?? '')).slice(0, 3);
+    out.push(active.length ? 'Shorts not out yet:' : 'Shorts not out yet: none.');
+    for (const m of active) {
+      const why = c.pipeline.explain(m.id);
+      const mu = usage[m.id];
+      const plan = planEntry(t.id, m.id);
+      out.push(`- ${m.id} v${m.version ?? 1} "${m.title || m.topic || 'untitled'}" · ${m.status}${m.error ? ` · error: ${String(m.error).slice(0, 160)}` : ''}${why ? ` · ${why}` : ''}${plan ? ` · filed for ${plan.day} (Week ${plan.week})${plan.posted ? ', posted' : ''}` : ''}${mu?.startedAt ? ` · started ${ago(mu.startedAt)}, ${fmtTok(totalTokens(mu.total))} tokens` : ''}`);
+    }
+    if (done.length) out.push(`Latest out: ${done.map((m) => `${m.id} "${m.title ?? ''}" (${m.status === 'published' ? 'published' : 'posted by the owner'}${m.publish_at ? ` ${m.publish_at.slice(0, 10)}` : ''})`).join('; ')}.`);
+    // what the desks said lately: problems first, then the latest few events (last 24 h)
+    const since = Date.now() - 24 * 3600_000;
+    const notes: { at: number; text: string; tone?: string; who: string }[] = [];
+    for (const a of c.agents.list()) {
+      for (const h of c.agents.history(a.id)) {
+        if (h.at < since) continue;
+        if (h.kind === 'notice') notes.push({ at: h.at, text: h.text, tone: h.tone, who: names[a.id] });
+        else if (h.kind === 'permission' && h.state === 'pending') notes.push({ at: h.at, text: `WAITING FOR THE OWNER'S OK: ${h.text}`, tone: 'warn', who: names[a.id] });
+      }
+    }
+    const problems = notes.filter((n) => n.tone === 'warn' || n.tone === 'error').sort((a, b) => b.at - a.at).slice(0, 8);
+    const recent = notes.filter((n) => !problems.includes(n)).sort((a, b) => b.at - a.at).slice(0, 8);
+    if (problems.length) out.push('Warnings in the last 24 h (newest first):', ...problems.map((n) => `- ${ago(n.at)} · ${n.who}: ${n.text.slice(0, 220)}`));
+    if (recent.length) out.push('Recent events (newest first):', ...recent.map((n) => `- ${ago(n.at)} · ${n.who}: ${n.text.slice(0, 200)}`));
+    const cut = Object.values(readJournal()).filter((j) => (j.team ?? MAIN_TEAM) === t.id);
+    if (cut.length) out.push(`Jobs cut off and waiting to resume: ${cut.map((j) => `${names[j.agent]}: ${j.display ?? j.short ?? 'a job'}${j.limit ? ' (plan limit)' : ''}`).join('; ')}.`);
+    out.push(`Chat logs for this team: ${t.id === MAIN_TEAM ? join(app.getPath('userData'), 'history') : join(app.getPath('userData'), 'history', t.id)}\\<desk>.json (script-writer, editor, reviewer, publisher). Toolkit: ${settingsFor(t.id).toolkitPath}`);
+  }
+  const todayKey = dayKey(Date.now(), s.audienceTimezone);
+  const upcoming = allEntries().filter((e) => e.day >= todayKey).sort((a, b) => a.day.localeCompare(b.day));
+  out.push('', '## Upload plan (today and later)');
+  out.push(upcoming.length ? upcoming.map((e) => `- ${e.day} · ${e.id} "${e.title}" (${tname(e.team)}, Week ${e.week}${e.posted ? ', posted' : ', not posted yet'})`).join('\n') : '- nothing filed for today or later');
+  return out.join('\n');
+}
+const fmtTok = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+/** the folders Dot may read */
+function assistantRoots(): string[] {
+  const s = loadSettings();
+  return [
+    ...uniqueToolkits().map((t) => t.toolkitPath),
+    join(app.getPath('userData'), 'history'),
+    renderRoot(s),
+    weeksRoot(s),
+    ...uniqueToolkits().map((t) => outputDir(t.toolkitPath)),
+  ].filter(Boolean);
+}
+const assistant = new Assistant({
+  snapshot: studioSnapshot,
+  roots: assistantRoots,
+  profile: () => teamProfile(MAIN_TEAM),
+  model: () => loadSettings().reviewerModel || 'opus',
+  emit: (e) => send('assistant:event', e),
+});
 
 // ---------------- Claude plan usage, the budget guard, and picking up after the limit resets
 const resetTimers = new Map<string, NodeJS.Timeout>();
@@ -618,6 +701,10 @@ app.whenReady().then(() => {
     return parts.join(' ') || 'Nothing to start.';
   });
   ipcMain.handle('agents:history', (_e, team: TeamId, id: AgentId) => crew(team).agents.history(id));
+  ipcMain.handle('assistant:get', () => ({ name: ASSISTANT_NAME, status: assistant.status, activity: assistant.activity, history: assistant.history }));
+  ipcMain.handle('assistant:ask', (_e, text: string) => assistant.ask(text));
+  ipcMain.handle('assistant:stop', () => assistant.stop());
+  ipcMain.handle('assistant:new', () => assistant.newChat());
   ipcMain.handle('agents:send', (_e, team: TeamId, id: AgentId, text: string) => crew(team).agents.send(id, text));
   ipcMain.handle('agents:stop', (_e, team: TeamId, id: AgentId) => crew(team).agents.stop(id));
   ipcMain.handle('agents:new', (_e, team: TeamId, id: AgentId) => crew(team).agents.newChat(id));
@@ -656,7 +743,7 @@ app.whenReady().then(() => {
   ipcMain.handle('teams:profile', (_e, team: TeamId, profile: string) => {
     const before = teamProfile(team);
     setTeamProfile(team, profile);
-    if (before !== teamProfile(team)) crew(team).agents.forgetSessions();
+    if (before !== teamProfile(team)) { crew(team).agents.forgetSessions(); if (team === MAIN_TEAM) assistant.forgetSession(); }
     sendGuard();
     void checkAccount(profile).then((a) => { accounts.set(profile, a); send('profiles', profileStates()); });
     return teamsChanged();

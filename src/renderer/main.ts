@@ -109,9 +109,55 @@ function refreshAgent(team: TeamId, a: AgentInfo) {
   }
 }
 
+// ---------------- Dot, the studio assistant (one chat for the whole studio, in the same side panel as the desks)
+let dotOpen = false;
+let dotName = 'Dot';
+let dotHistory: ChatItem[] = [];
+let dotStatus: { status: string; activity?: string } = { status: 'idle' };
+const DOT_STARTERS = ["How's everything going?", 'Is anything stuck or waiting for me?', "What's going up this week?", 'How much of my Claude plan is left?'];
+function showDotStatus() {
+  if (!dotOpen) return;
+  $('#chat .status').textContent = dotStatus.status === 'working' ? dotStatus.activity ?? 'thinking…' : dotStatus.status;
+  $('#stopBtn').hidden = dotStatus.status !== 'working';
+}
+async function openDot() {
+  if (open) closeChat();
+  const d = await api.assistantGet();
+  dotName = d.name;
+  dotHistory = d.history;
+  dotStatus = { status: d.status, activity: d.activity };
+  dotOpen = true;
+  office.inputEnabled = false;
+  if (document.pointerLockElement) document.exitPointerLock();
+  const chat = $('#chat');
+  chat.classList.add('open');
+  chat.setAttribute('aria-hidden', 'false');
+  const av = $('#chat .avatar');
+  av.style.background = '#f2b84b';
+  av.textContent = dotName[0];
+  $('#chat .name').textContent = dotName;
+  $('#chat .role').textContent = 'Studio assistant · every team';
+  ($('#input') as HTMLTextAreaElement).disabled = false;
+  ($('#sendBtn') as HTMLButtonElement).disabled = false;
+  $('#newChat').hidden = false;
+  ($('#input') as HTMLTextAreaElement).placeholder = `Ask ${dotName} how things are going…`;
+  renderMessages();
+  showDotStatus();
+  setTimeout(() => $('#input').focus(), 250);
+}
+$('#dotBtn').addEventListener('click', () => (dotOpen ? closeChat() : void openDot()));
+api.onAssistant((e) => {
+  if (e.type === 'reset') { dotHistory = []; if (dotOpen) renderMessages(); return; }
+  if (e.type === 'status') { dotStatus = { status: e.status, activity: e.activity }; $('#dotBtn').classList.toggle('busy', e.status === 'working'); showDotStatus(); return; }
+  const i = dotHistory.findIndex((x) => x.id === e.item.id);
+  if (i >= 0) dotHistory[i] = e.item; else dotHistory.push(e.item);
+  if (dotOpen) upsertEl(e.item);
+});
+
 async function openChat(team: TeamId, id: AgentId) {
   const a = teamAgents(team).find((x) => x.id === id);
   if (!a) return;
+  dotOpen = false;
   open = { team, id };
   setActive(team);
   office.setTalking(hkey(team, id));
@@ -139,6 +185,7 @@ async function openChat(team: TeamId, id: AgentId) {
 function closeChat() {
   if (open) office.setAgentSpeaking(open.team, open.id, false);
   open = null;
+  dotOpen = false;
   office.setTalking(null);
   office.inputEnabled = true;
   $('#chat').classList.remove('open');
@@ -151,12 +198,13 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('#weeks').hidden) return closeWeeks();
   if (e.key === 'Escape' && !$('#backlog').hidden) return closeBacklog();
   if (e.key === 'Escape' && !$('#teams').hidden) return closeTeams();
-  if (e.key === 'Escape' && open && !document.pointerLockElement && $('#settings').hidden) closeChat();
+  if (e.key === 'Escape' && (open || dotOpen) && !document.pointerLockElement && $('#settings').hidden) closeChat();
 });
 $('#newChat').addEventListener('click', async () => {
+  if (dotOpen && confirm(`Start a new conversation with ${dotName}? This one will be cleared.`)) return void api.assistantNew();
   if (open && confirm('Start a new conversation? The current one will be cleared from this desk.')) await api.newChat(open.team, open.id);
 });
-$('#stopBtn').addEventListener('click', () => open && api.stop(open.team, open.id));
+$('#stopBtn').addEventListener('click', () => (dotOpen ? void api.assistantStop() : open && api.stop(open.team, open.id)));
 
 const composer = $('#composer') as HTMLFormElement;
 const input = $('#input') as HTMLTextAreaElement;
@@ -176,10 +224,11 @@ input.addEventListener('input', () => {
 });
 function sendText(text: string) {
   const t = text.trim();
-  if (!t || !open) return;
+  if (!t || (!open && !dotOpen)) return;
   input.value = '';
   input.style.height = 'auto';
-  void api.send(open.team, open.id, t);
+  if (dotOpen) void api.assistantAsk(t);
+  else void api.send(open!.team, open!.id, t);
 }
 
 const itemEls = new Map<string, HTMLElement>();
@@ -187,8 +236,20 @@ function renderMessages() {
   const box = $('#messages');
   box.innerHTML = '';
   itemEls.clear();
-  const items = (open && histories.get(hkey(open.team, open.id))) || [];
+  const items = dotOpen ? dotHistory : (open && histories.get(hkey(open.team, open.id))) || [];
   const a = open ? teamAgents(open.team).find((x) => x.id === open!.id) : undefined;
+  if (dotOpen && !items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.innerHTML = `<b>${dotName}</b> keeps an eye on the whole studio: every team, every desk, every Short. Ask how things are going, why something is stuck, or what's going up next.<div class="starters"></div>`;
+    for (const q of DOT_STARTERS) {
+      const b = document.createElement('button');
+      b.textContent = q;
+      b.onclick = () => sendText(q);
+      empty.querySelector('.starters')!.appendChild(b);
+    }
+    box.appendChild(empty);
+  }
   if (!items.length && a && a.status !== 'offline') {
     const empty = document.createElement('div');
     empty.className = 'empty';

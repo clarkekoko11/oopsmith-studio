@@ -40,6 +40,11 @@ const api: StudioApi = {
   newChat: (team, a) => ipcRenderer.invoke('agents:new', team, a),
   answerPermission: (team, a, id, allow) => ipcRenderer.invoke('agents:permission', team, a, id, allow),
   onEvent: (cb) => on<AgentEvent>('agent:event', cb),
+  assistantGet: () => ipcRenderer.invoke('assistant:get'),
+  assistantAsk: (text) => ipcRenderer.invoke('assistant:ask', text),
+  assistantStop: () => ipcRenderer.invoke('assistant:stop'),
+  assistantNew: () => ipcRenderer.invoke('assistant:new'),
+  onAssistant: (cb) => on('assistant:event', cb),
 
   getAccount: () => ipcRenderer.invoke('account:get'),
   recheckAccount: () => ipcRenderer.invoke('account:recheck'),
