@@ -160,6 +160,11 @@ export interface UsageState {
   utilization?: number;
   window?: string;
   resetsAt?: number;
+  /** 0..1 of the weekly window used, when known. */
+  weekUtilization?: number;
+  weekResetsAt?: number;
+  /** came from reading the plan's usage (not from a rate-limit event) */
+  polled?: boolean;
 }
 
 export interface Settings {

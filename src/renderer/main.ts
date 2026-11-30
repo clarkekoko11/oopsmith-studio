@@ -403,12 +403,17 @@ function showUsage(u: UsageState | undefined) {
   const el = $('#usage');
   if (!u) { el.hidden = true; return; }
   el.hidden = u.utilization === undefined && !u.status;
-  const pct = Math.round((u.utilization ?? (u.status === 'rejected' ? 1 : 0)) * 100);
+  const used = u.utilization ?? (u.status === 'rejected' ? 1 : undefined);
+  const pct = Math.min(100, Math.round((used ?? 0) * 100));
   (el.querySelector('.meter i') as HTMLElement).style.width = pct + '%';
-  el.querySelector('.val')!.textContent = u.utilization !== undefined ? `${pct}%` : u.status === 'rejected' ? 'limit' : 'ok';
-  el.classList.toggle('warn', u.status === 'allowed_warning');
+  el.querySelector('.val')!.textContent = u.status === 'rejected' ? 'limit' : used !== undefined ? `${pct}%` : '…';
+  el.classList.toggle('warn', u.status !== 'rejected' && (u.status === 'allowed_warning' || pct >= 80));
   el.classList.toggle('full', u.status === 'rejected');
-  el.title = `Claude plan usage (${u.window?.replace('_', '-') ?? 'current window'})${u.resetsAt ? ` · resets ${new Date(u.resetsAt * (u.resetsAt < 1e12 ? 1000 : 1)).toLocaleString()}` : ''}`;
+  const when = (r?: number) => (r ? new Date(r * (r < 1e12 ? 1000 : 1)).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '');
+  const label = u.window === 'five_hour' ? 'This 5-hour session' : u.window === 'seven_day' ? 'This week' : 'Current window';
+  const lines = [`Claude plan usage`, `${label}: ${used !== undefined ? `${pct}%` : 'not known yet'}${u.resetsAt ? ` · resets ${when(u.resetsAt)}` : ''}`];
+  if (u.weekUtilization !== undefined && u.window !== 'seven_day') lines.push(`This week: ${Math.round(u.weekUtilization * 100)}%${u.weekResetsAt ? ` · resets ${when(u.weekResetsAt)}` : ''}`);
+  el.title = lines.join('\n');
 }
 
 // ---------------- settings (side menu, one section at a time)

@@ -9,7 +9,7 @@ import type { TeamConfig, TeamId, UsageState } from '../shared/types';
 import { profileName, teamProfile } from './profiles';
 import { loadSettings } from './settings';
 
-interface P { utilization?: number; status?: UsageState['status']; resetsAt?: number; seen: number; window?: string }
+interface P { utilization?: number; status?: UsageState['status']; resetsAt?: number; seen: number; window?: string; weekUtilization?: number; weekResetsAt?: number }
 const file = () => join(app.getPath('userData'), 'guard.json');
 let loaded: Record<string, P> | null = null;
 const st = (): Record<string, P> => {
@@ -24,7 +24,7 @@ const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric
 
 export function recordUsage(u: UsageState) {
   const k = u.profile ?? '';
-  st()[k] = { utilization: u.utilization, status: u.status, resetsAt: resetMs(u.resetsAt), seen: Date.now(), window: u.window };
+  st()[k] = { utilization: u.utilization, status: u.status, resetsAt: resetMs(u.resetsAt), seen: Date.now(), window: u.window, weekUtilization: u.weekUtilization, weekResetsAt: resetMs(u.weekResetsAt) };
   persist();
 }
 
@@ -40,7 +40,7 @@ function current(profile: string): P | null {
 
 export function lastUsage(profile: string): UsageState | null {
   const p = current(profile);
-  return p ? { profile, status: p.status, utilization: p.utilization, resetsAt: p.resetsAt, window: p.window } : null;
+  return p ? { profile, status: p.status, utilization: p.utilization, resetsAt: p.resetsAt, window: p.window, weekUtilization: p.weekUtilization, weekResetsAt: p.weekResetsAt } : null;
 }
 
 /** null = this team may start new Claude jobs. */

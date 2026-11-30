@@ -18,6 +18,7 @@ import { dayKey, daysForQuota, describeSlot } from './schedule';
 import { allEntries, dueReminders, filedVideo, planEntry, planState, plannedDays, renderRoot, weekFolder, weeksRoot } from './weeks';
 import { applyUpdate, checkForUpdate } from './updater';
 import { allUsage, madeMs, totalTokens } from './usage';
+import { readPlanUsage } from './planUsage';
 import { disableWorkerUpload, listChannels } from './buffer';
 import { getSecret, hasSecret, setSecret } from './secrets';
 import { publishSetupMissing } from './pipeline';
@@ -136,6 +137,7 @@ function makeCrew(team: TeamId): Crew {
   agents.onUsage(() => send('board:changed', team));
   agents.onTurnEnd(() => {
     send('board:changed', team);
+    setTimeout(() => void pollPlanUsage(teamProfile(team)), 15_000);
     void tickAll();
   });
   return { agents, pipeline };
@@ -374,8 +376,19 @@ function guardStates(): GuardState[] {
   return teams.map((t) => ({ team: t.id, paused: pausedReason(t.id, teams) }));
 }
 const sendGuard = () => send('guard', guardStates());
-function onUsage(u: UsageState) {
+function onUsage(incoming: UsageState) {
   const before = guardStates();
+  // A rate-limit event usually carries no percentage: keep the last one read from the plan instead of blanking the meter.
+  const last = lastUsage(incoming.profile ?? '');
+  const u: UsageState = incoming.utilization !== undefined ? { ...incoming, weekUtilization: incoming.weekUtilization ?? last?.weekUtilization, weekResetsAt: incoming.weekResetsAt ?? last?.weekResetsAt } : {
+    ...last,
+    ...Object.fromEntries(Object.entries(incoming).filter(([, v]) => v !== undefined)),
+    utilization: last?.utilization,
+    window: last?.window ?? incoming.window,
+    resetsAt: last?.resetsAt !== undefined && last.utilization !== undefined ? last.resetsAt : incoming.resetsAt,
+  };
+  if (incoming.polled) u.status = (incoming.utilization ?? 0) >= 1 ? 'rejected' : last?.status === 'rejected' ? 'rejected' : (incoming.utilization ?? 0) >= 0.8 ? 'allowed_warning' : 'allowed';
+  delete u.polled;
   recordUsage(u);
   send('usage', u);
   const after = guardStates();
@@ -790,6 +803,7 @@ app.whenReady().then(() => {
   ipcMain.handle('profiles:recheck', async (_e, id: string) => {
     const a = await checkAccount(id);
     accounts.set(id, a);
+    void pollPlanUsage(id, 0);
     if (!id) { account = a; send('account', a); }
     const p = profileStates();
     send('profiles', p);
@@ -798,6 +812,7 @@ app.whenReady().then(() => {
   ipcMain.handle('teams:profile', (_e, team: TeamId, profile: string) => {
     const before = teamProfile(team);
     setTeamProfile(team, profile);
+    void pollPlanUsage(profile, 0);
     if (before !== teamProfile(team)) { crew(team).agents.forgetSessions(); if (team === MAIN_TEAM) assistant.forgetSession(); }
     sendGuard();
     void checkAccount(profile).then((a) => { accounts.set(profile, a); send('profiles', profileStates()); });
@@ -968,7 +983,22 @@ app.whenReady().then(() => {
     send('profiles', profileStates());
   });
   for (const p of listProfiles().filter((x) => x.id)) void checkAccount(p.id).then((a) => { accounts.set(p.id, a); send('profiles', profileStates()); });
+  setTimeout(() => pollAllPlanUsage(0), 8000);
 });
+
+// ---- plan usage meter: read each account's plan usage every 5 minutes, and shortly after agents finish a turn
+const planRead = new Map<string, number>();
+function usedProfiles(): string[] {
+  return [...new Set(['', ...listTeams().map((t) => teamProfile(t.id))])];
+}
+async function pollPlanUsage(profile: string, minGapMs = 60_000) {
+  if (Date.now() - (planRead.get(profile) ?? 0) < minGapMs) return;
+  planRead.set(profile, Date.now());
+  const u = await readPlanUsage(profile);
+  if (u) onUsage(u);
+}
+const pollAllPlanUsage = (minGapMs?: number) => { for (const p of usedProfiles()) void pollPlanUsage(p, minGapMs); };
+setInterval(() => pollAllPlanUsage(4 * 60_000), 5 * 60_000);
 
 // ---- daily autopilot run: once a day at settings.dailyTime (or the first time the app is open after it)
 const today = () => {
