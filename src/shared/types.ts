@@ -94,6 +94,12 @@ export interface PlanState {
   weeks: WeekSummary[];
   /** Shorts still being made (not yet filed) across all teams */
   inProduction: number;
+  /** Buffer slots and the posting queue (null when not posting through Buffer) */
+  buffer?: { used: number; limit: number; waiting: number; fullHold: boolean } | null;
+  /** Shorts lined up and not live yet, and the target the daily run keeps */
+  runway?: number;
+  runwayTarget?: number;
+  runwayDays?: number;
 }
 
 /** Why a team's desks aren't starting new jobs right now (null = running). */
@@ -242,6 +248,10 @@ export interface Settings {
   startWithWindows: boolean;
   /** "Make today's Short" starts every team (false = only the team you're looking at) */
   runAllTeams: boolean;
+  /** Buffer: most posts the app keeps scheduled there at once (free plan: 10 per channel); the rest wait in line */
+  bufferLimit: number;
+  /** the daily run keeps about this many days of Shorts lined up (being made, waiting, scheduled), then rests */
+  runwayDays: number;
 }
 
 export interface UpdateInfo {

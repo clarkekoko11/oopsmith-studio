@@ -452,6 +452,8 @@ async function openSettings(section?: string) {
   ($('#geminiKey') as HTMLInputElement).placeholder = s.hasGeminiKey ? '•••••••• saved (paste a new one to replace)' : 'Paste key from Google AI Studio';
   $('#geminiMsg').textContent = '';
   ($('#budgetGuard') as HTMLSelectElement).value = String(s.budgetGuard ?? 0.8);
+  ($('#runwayDays') as HTMLSelectElement).value = String(s.runwayDays ?? 14);
+  ($('#bufferLimit') as HTMLSelectElement).value = String(s.bufferLimit ?? 10);
   ($('#backlogAuto') as HTMLInputElement).checked = s.backlogAuto;
   ($('#notifyDesktop') as HTMLInputElement).checked = s.notifyDesktop;
   ($('#ntfyTopic') as HTMLInputElement).value = s.ntfyTopic;
@@ -1177,6 +1179,13 @@ $('#quotaPreset').addEventListener('change', async (e) => {
 
 // ---------------- the weekly plan: top bar chip + Upload weeks panel
 let plan: PlanState | null = null;
+/** "Buffer 10/10 · 4 waiting · runway 14/14" (Buffer part only when posting through Buffer). */
+function queueLine(p: PlanState): string {
+  const parts: string[] = [];
+  if (p.buffer) parts.push(`Buffer ${p.buffer.used}/${p.buffer.limit >= 2000 ? '∞' : p.buffer.limit}${p.buffer.fullHold ? ' (lowered: Buffer has other posts)' : ''} · ${p.buffer.waiting} waiting`);
+  if (p.runway !== undefined && p.runwayTarget) parts.push(`${p.runway} of ${p.runwayTarget} lined up (${p.runwayDays} days)`);
+  return parts.join(' · ');
+}
 function showPlan(p: PlanState) {
   plan = p;
   const chip = $('#weekBtn');
@@ -1187,14 +1196,14 @@ function showPlan(p: PlanState) {
   const posted = cur?.entries.filter((e) => e.posted).length ?? 0;
   chip.querySelector('b')!.textContent = `${filed}/${p.quota}`;
   chip.classList.toggle('full', filed >= p.quota);
-  chip.title = `Week ${p.current}: ${filed} of ${p.quota} Shorts filed, ${posted} posted · ${p.inProduction} being made`;
+  chip.title = `Week ${p.current}: ${filed} of ${p.quota} Shorts filed, ${posted} posted · ${p.inProduction} being made${queueLine(p) ? ` · ${queueLine(p)}` : ''}`;
   $('#quotaState').textContent = `${p.quota} a week`;
   if (!$('#weeks').hidden) renderWeeks();
 }
 api.onPlan(showPlan);
 function renderWeeks() {
   if (!plan) return;
-  $('#quotaLabel').textContent = `${plan.quota} Short${plan.quota === 1 ? '' : 's'} a week · ${plan.inProduction} being made now`;
+  $('#quotaLabel').textContent = `${plan.quota} Short${plan.quota === 1 ? '' : 's'} a week · ${plan.inProduction} being made now${queueLine(plan) ? ` · ${queueLine(plan)}` : ''}`;
   $('#weeksPath').textContent = plan.weeksDir;
   const box = $('#weekList');
   box.innerHTML = '';
@@ -1276,6 +1285,8 @@ $('#resetWeeks').addEventListener('click', () => void chooseFolder('weeks', true
 
 // ---------------- simple settings
 $('#budgetGuard').addEventListener('change', (e) => api.saveSettings({ budgetGuard: Number((e.target as HTMLSelectElement).value) }));
+$('#runwayDays').addEventListener('change', async (e) => { await api.saveSettings({ runwayDays: Number((e.target as HTMLSelectElement).value) }); void api.getPlan().then(showPlan); });
+$('#bufferLimit').addEventListener('change', async (e) => { await api.saveSettings({ bufferLimit: Number((e.target as HTMLSelectElement).value) }); void api.getPlan().then(showPlan); });
 $('#backlogAuto').addEventListener('change', (e) => api.saveSettings({ backlogAuto: (e.target as HTMLInputElement).checked }));
 $('#notifyDesktop').addEventListener('change', (e) => api.saveSettings({ notifyDesktop: (e.target as HTMLInputElement).checked }));
 $('#ntfyTopic').addEventListener('change', (e) => api.saveSettings({ ntfyTopic: (e.target as HTMLInputElement).value.trim() }));

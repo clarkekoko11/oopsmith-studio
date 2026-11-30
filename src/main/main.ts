@@ -28,6 +28,7 @@ import { cloneToolkit, commitAndPush, pullToolkit } from './git';
 import { claudeExecutable } from './sdk';
 import { AgentManager, readJournal } from './agents';
 import { Assistant, ASSISTANT_NAME } from './assistant';
+import { bufferGate, bufferQueue, bufferUsed, runwayCount, runwayTarget, teamsToStart, IN_BUFFER, type QShort } from './queue';
 import { inside } from './permissions';
 import { loadSettings, saveSettings, setGeminiKey, testGeminiKey } from './settings';
 import { addTeam, crewOf, listTeams, removeTeam, renameTeam, setTeamPath, setTeamRepo, settingsFor, teamsOnToolkit, uniqueToolkits } from './teams';
@@ -121,6 +122,9 @@ function makeCrew(team: TeamId): Crew {
   // teams sharing a toolkit: each works on its own Shorts
   pipeline.owner = (m) => ownerOf(team, m);
   pipeline.firstOnToolkit = () => teamsOnToolkit(settingsFor(team).toolkitPath)[0]?.id === team;
+  pipeline.bufferGate = (id) => bufferGate(allShorts(), id, bufferLimit(), queueEligible);
+  pipeline.onBufferFull = () => learnBufferLimit();
+  pipeline.bufferGateLimit = () => bufferLimit();
   pipeline.busyElsewhere = (id) => [...crews.entries()].some(([t, c]) => t !== team && sameToolkit(t, team) && (['script-writer', 'editor', 'reviewer', 'publisher'] as AgentId[]).some((a) => c.agents.currentWork(a) === id));
   pipeline.onBlocked = (raw) => {
     const message = rn(team, raw);
@@ -164,6 +168,49 @@ type RegShort = { id: string; team?: string; status?: string; error?: string; ti
 function registryOf(team: TeamId): Record<string, RegShort> {
   try { return JSON.parse(readFileSync(join(settingsFor(team).toolkitPath, 'shorts', 'registry.json'), 'utf8')).shorts ?? {}; } catch { return {}; }
 }
+// ---------------- the posting queue and the runway (rules in queue.ts)
+/** Every Short in every toolkit, with the team it belongs to and whether you pushed it to the front. */
+function allShorts(): QShort[] {
+  const out: QShort[] = [];
+  for (const t of uniqueToolkits()) {
+    for (const m of Object.values(registryOf(t.id))) {
+      const team = ownerOf(t.id, m);
+      out.push({ id: m.id, team, status: m.status, publish_at: m.publish_at, prio: crews.get(team)?.pipeline.priority(m.id) ?? false });
+    }
+  }
+  return out;
+}
+/**
+ * Buffer refused a post as full while the app had only N of its own posts there (you scheduled others yourself):
+ * use N as the limit until the app restarts or you change the setting, so it stops bumping into Buffer.
+ */
+let learned: { limit: number; setting: number } | null = null;
+function learnBufferLimit(): boolean {
+  const setting = loadSettings().bufferLimit || 10;
+  const used = bufferUsed(allShorts());
+  const fresh = !learned || learned.setting !== setting || used < learned.limit;
+  learned = { limit: Math.max(1, Math.min(setting, used)), setting };
+  sendPlan();
+  return fresh;
+}
+const bufferLimit = () => {
+  const setting = Math.max(1, loadSettings().bufferLimit || 10);
+  return learned && learned.setting === setting ? Math.min(setting, learned.limit) : setting;
+};
+/** Shorts that go into the queue by themselves (auto upload on) or because you pushed them. */
+const queueEligible = (m: QShort) => loadSettings().youtubeAutoUpload || !!m.prio;
+/** One line for the Weeks plan and Dot: Buffer slots, the queue and the runway. */
+function queueStats() {
+  const s = loadSettings();
+  const all = allShorts();
+  const runway = runwayCount(all);
+  const target = runwayTarget(s.runwayDays || 14, s.postingDays.length);
+  return {
+    buffer: s.publishVia === 'buffer' ? { used: bufferUsed(all), limit: bufferLimit(), waiting: bufferQueue(all, queueEligible).length, fullHold: bufferLimit() < Math.max(1, s.bufferLimit || 10) } : null,
+    runway, runwayTarget: target, runwayDays: s.runwayDays || 14,
+  };
+}
+
 /** Upload days already used: the weekly plan plus Shorts posted or scheduled another way, on every team. */
 function takenDaysAll(): Set<string> {
   const tz = loadSettings().audienceTimezone;
@@ -180,7 +227,8 @@ function inProduction(): number {
   }
   return n;
 }
-const sendPlan = () => send('plan', planState(inProduction()));
+const planWithQueue = () => ({ ...planState(inProduction()), ...queueStats() });
+const sendPlan = () => send('plan', planWithQueue());
 /** Shorts that are out (posted by you or published), all teams. */
 function postedCount(): number {
   let n = 0;
@@ -240,7 +288,14 @@ function studioSnapshot(): string {
   out.push(`Now: ${stamp(Date.now())} (owner's PC time). App version ${app.getVersion()}.`);
   out.push(`Autopilot: ${s.autopilot ? 'ON' : 'OFF (Shorts only move on when the owner presses "Send on")'}. Daily run: ${/^\d{1,2}:\d{2}$/.test(s.dailyTime) ? s.dailyTime : 'off'}, last ran ${s.lastDailyRun || 'never'}. "Make today's Short" runs ${s.runAllTeams && teams.length > 1 ? 'every team' : 'one team'}.`);
   out.push(`Publishing: ${s.publishVia === 'manual' ? 'manual (approved Shorts are filed into Week folders; the owner uploads and presses "Mark as posted")' : s.publishVia === 'buffer' ? `through Buffer (video host: ${s.mediaHost === 'r2' ? 'Cloudflare R2' : 'Cloudinary'})` : 'YouTube direct'}${publishSetupMissing(s) ? `. Setup missing: ${publishSetupMissing(s)}` : ''}. Rendering ${s.renderReady ? 'is set up' : 'is NOT set up yet'}; the graphics card is ${renderBusy() ? 'rendering right now' : 'free'}.`);
-  out.push(`Posting days: ${s.postingDays.join(', ')} (audience time zone ${s.audienceTimezone}). Weekly quota ${s.postingDays.length}. Shorts in production across all teams: ${inProduction()}. Posted so far: ${postedCount()}.`);
+  out.push(`Posting days: ${s.postingDays.join(', ')} (audience time zone ${s.audienceTimezone}), one Short per posting day. Shorts in production across all teams: ${inProduction()}. Posted so far: ${postedCount()}.`);
+  const qs = queueStats();
+  out.push(`Runway: ${qs.runway} Shorts lined up and not live yet (target ${qs.runwayTarget}, about ${qs.runwayDays} days); the daily run only starts as many teams as it takes to get back to the target, and everyone rests when it's full.`);
+  if (qs.buffer) {
+    const q = bufferQueue(allShorts(), queueEligible);
+    const nextLive = allShorts().filter((m) => IN_BUFFER.test(m.status ?? '') && m.publish_at && Date.parse(m.publish_at) > Date.now()).map((m) => Date.parse(m.publish_at!)).sort((a, b) => a - b)[0];
+    out.push(`Buffer: ${qs.buffer.used}/${qs.buffer.limit} posts scheduled${qs.buffer.fullHold ? ' (Buffer refused more than this: other posts are scheduled there by hand, so the app uses this lower limit until it restarts)' : ''}. Waiting in line for a slot (in order): ${q.length ? q.map((m) => `${m.id} (${tname(m.team)}${m.prio ? ', pushed to the front' : ''})`).join(', ') : 'none'}.${nextLive ? ` Next post goes live ${stamp(nextLive)}, which frees a slot.` : ''}`);
+  }
   const acct = account.checked ? (account.signedIn ? `signed in${account.email ? ` as ${account.email}` : ''}` : 'NOT signed in') : 'not checked yet';
   out.push(`Claude account (main): ${acct}.`);
   for (const t of teams) {
@@ -766,7 +821,7 @@ app.whenReady().then(() => {
   });
 
   // ---- weekly plan and folders
-  ipcMain.handle('plan:get', () => planState(inProduction()));
+  ipcMain.handle('plan:get', () => planWithQueue());
   ipcMain.handle('plan:days', (_e, days: Settings['postingDays']) => {
     saveSettings({ postingDays: days?.length ? days : daysForQuota(7) });
     const p = planState(inProduction());
@@ -920,13 +975,9 @@ const today = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
-/** Shorts ready or on their way, not yet posted: a full week's worth means the daily run can rest. */
-function aheadCount(): number {
-  const tz = loadSettings().audienceTimezone;
-  const todayKey = dayKey(Date.now(), tz);
-  return inProduction() + allEntries().filter((e) => !e.posted && e.day >= todayKey).length;
-}
 let quotaNoticeDay = '';
+/** how many more teams today's daily run may start (decided at the day's first check; null = not decided yet) */
+let allowance: number | null = null;
 /** 'started', 'busy' (Scripty is working), or why it didn't start. */
 /** Backlog cards handed to a team's Scripty and not used yet (so two teams never take the same story). */
 const cardTaken = new Map<string, TeamId>();
@@ -948,14 +999,7 @@ async function runDaily(team: TeamId, reason: 'manual' | 'schedule', cardId?: st
   const paused = pausedReason(team, listTeams());
   if (paused && reason === 'schedule') return `Waiting: ${paused}`;
   const s = loadSettings();
-  // the weekly quota: once a full week of Shorts is ready or being made, the daily run skips a day
-  if (reason === 'schedule' && !cardId && aheadCount() >= s.postingDays.length) {
-    if (quotaNoticeDay !== today()) {
-      quotaNoticeDay = today();
-      agents.post('script-writer', { kind: 'notice', text: `Skipping today's Short: ${aheadCount()} Shorts are already ready or on the way, a full week (${s.postingDays.length} a week). The daily run starts again when one is posted.` });
-    }
-    return 'quota';
-  }
+  // the runway is checked by the daily scheduler (it decides how many teams start); a schedule call here is one it chose
   const cards = readyCards(settingsFor(team).toolkitPath);
   const ready = new Set(cards.map((c) => c.id));
   for (const k of [...cardTaken.keys()]) if (!ready.has(k.split('|')[1])) cardTaken.delete(k);   // used or set aside
@@ -983,12 +1027,26 @@ setInterval(() => {
   if (now.getHours() * 60 + now.getMinutes() < h * 60 + m) return;
   // every team makes its own Short each day, in parallel (each on its own Claude account); teams sharing a toolkit
   // take turns choosing their story. A team counts as done for today once its run started (or was skipped).
-  if (dailyDay !== today()) { dailyDay = today(); dailyDone.clear(); }
+  if (dailyDay !== today()) { dailyDay = today(); dailyDone.clear(); allowance = null; }
   const ready = listTeams().filter((t) => !dailyDone.has(t.id) && (accounts.get(teamProfile(t.id)) ?? (teamProfile(t.id) ? undefined : account))?.signedIn);
   if (!ready.length) return;
   void (async () => {
+    // the runway: only as many teams start as it takes to keep enough Shorts lined up (being made, waiting, scheduled)
+    // decided once a day (at the first check), then used up as teams start
+    const all = allShorts();
+    const runway = runwayCount(all), target = runwayTarget(s.runwayDays || 14, s.postingDays.length);
+    if (allowance === null) allowance = teamsToStart(runway, target, ready.length);
     for (const t of ready) {
+      if (allowance <= 0) {
+        dailyDone.add(t.id); saveDaily();
+        if (quotaNoticeDay !== today()) {
+          quotaNoticeDay = today();
+          crew(t.id).agents.post('script-writer', { kind: 'notice', text: `Resting today: ${runway} Shorts are already lined up (target ${target}, about ${s.runwayDays || 14} days of posts). Teams start again as Shorts go live.` });
+        }
+        continue;
+      }
       const r = await runDaily(t.id, 'schedule');
+      if (r === 'started') allowance--;
       if (r !== 'busy' && !r.startsWith('Waiting')) { dailyDone.add(t.id); saveDaily(); }
     }
     if (listTeams().every((t) => dailyDone.has(t.id))) saveSettings({ lastDailyRun: today() });

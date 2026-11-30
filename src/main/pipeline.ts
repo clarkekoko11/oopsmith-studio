@@ -17,6 +17,7 @@ import { outputDir, renderBusy, renderShort, shortsCmd } from './render';
 import { loadSettings } from './settings';
 import { crewOf, settingsFor } from './teams';
 import { fmtDuration, markDone, recordRender } from './usage';
+import { isBufferFullError, type Gate } from './queue';
 import { renameCrew } from '../shared/types';
 
 type Reg = { shorts: Record<string, { id: string; team?: string; status?: string; error?: string; title?: string; topic?: string; created?: string; file?: string; version?: number; publish_at?: string; buffer_post_id?: string; media_url?: string; youtube_id?: string }> };
@@ -51,6 +52,14 @@ export class Pipeline {
   busyElsewhere: (id: string) => boolean = () => false;
   /** this team is the first one on its toolkit (does the once-per-toolkit jobs) */
   firstOnToolkit: () => boolean = () => true;
+  /** May this Short go into Buffer now? (one queue across every team, and Buffer's slot limit; set by main) */
+  bufferGate: (id: string) => Gate = () => ({ ok: true });
+  /** Buffer refused a post because its queue is full (set by main: lowers the limit to what Buffer allows; true = news) */
+  onBufferFull: () => boolean = () => true;
+  /** You asked for this Short (Publish now / Send on / Try again): it goes first in the Buffer queue. */
+  priority(id: string) { return this.uploadNow.has(id) || this.manual.has(id); }
+  /** the Buffer limit in use right now (set by main) */
+  bufferGateLimit: () => number = () => 10;
   /** a Short of this team, that no other team is busy with */
   private mine(m: { id: string; team?: string }) { return this.owner(m) === this.team && !this.busyElsewhere(m.id); }
 
@@ -147,7 +156,11 @@ export class Pipeline {
         return m.file ? 'Next to be filed into its week folder.' : 'Ready for you to post (details below). Then press "Mark as posted".';
       }
       if (!s.youtubeAutoUpload && !this.uploadNow.has(id)) return 'Ready: press "Publish now".';
-      return s.publishVia === 'buffer' ? 'Next in line to schedule in Buffer.' : 'Next in line to upload to YouTube.';
+      if (s.publishVia === 'buffer') {
+        const g = this.bufferGate(id);
+        return g.ok ? 'Next in line to schedule in Buffer.' : `${g.why}.`;
+      }
+      return 'Next in line to upload to YouTube.';
     }
     if (busy('editor') === id) return 'Cutter is working on it now.';
     if (busy('reviewer') === id) return 'Hawk is reviewing it now.';
@@ -254,7 +267,15 @@ export class Pipeline {
     if (this.agents.isIdle(publisher) && !publishBusy()) {
       const needDetails = by('approved').find((id) => this.attempt('details', id, 2));
       const retry = Object.values(reg.shorts).filter((m) => m.status === 'publish_failed' && this.manual.has(m.id) && this.mine(m)).map((m) => m.id);
-      const ready = [...by('ready_to_publish'), ...retry].find((id) => (s.youtubeAutoUpload || this.uploadNow.has(id) || this.manual.has(id)) && this.attempt('publish', `${id}v${reg.shorts[id].version ?? 1}`, 2));
+      // Shorts you pushed go first; with Buffer only the head of the studio-wide queue goes, and only into a free slot
+      // (checked before a try is used up, so waiting in line never wears out a Short's tries)
+      const cands = [...by('ready_to_publish'), ...retry]
+        .filter((id) => s.youtubeAutoUpload || this.uploadNow.has(id) || this.manual.has(id))
+        .sort((a, b) => Number(this.priority(b)) - Number(this.priority(a)) || a.localeCompare(b));
+      const ok = (id: string) => this.attempt('publish', `${id}v${reg.shorts[id].version ?? 1}`, 2);
+      const ready = s.publishVia === 'buffer'
+        ? cands.find((id) => this.bufferGate(id).ok && ok(id))
+        : cands.find(ok);
       if (ready && s.publishVia !== 'manual' && !publishSetupMissing(s)) {
         void (s.publishVia === 'buffer' ? this.publish(ready) : this.uploadYouTube(ready));
       } else if (needDetails) {
@@ -368,9 +389,17 @@ export class Pipeline {
       this.agents.post(publisher, { kind: 'agent', text: `**${id} is in Buffer** ${when}. See it at https://publish.buffer.com` });
     } catch (e) {
       const msg = (e as Error).message;
-      await shortsCmd(s.pythonCommand, s.toolkitPath, ['set', id, 'status=publish_failed', `error=${msg.slice(0, 300)}`]);
-      this.agents.post(publisher, { kind: 'notice', tone: 'error', text: `Couldn't schedule ${id} in Buffer: ${msg}` });
-      this.onEvent({ type: 'failed', id, title: m.title ?? id, text: `Couldn't schedule ${id} in Buffer: ${msg}` });
+      if (isBufferFullError(msg)) {
+        // Buffer's queue is full (e.g. posts scheduled there by hand): back in line, not a failure
+        const news = this.onBufferFull();
+        this.tries.delete(`publish:${id}v${m.version ?? 1}`);
+        await shortsCmd(s.pythonCommand, s.toolkitPath, ['set', id, 'status=ready_to_publish', 'error=']);
+        if (news) this.agents.post(publisher, { kind: 'notice', tone: 'warn', text: `Buffer's queue is full (${msg}), probably with posts scheduled there by hand. ${id} waits its turn, and the app keeps no more than ${this.bufferGateLimit()} posts in Buffer until it restarts.` });
+      } else {
+        await shortsCmd(s.pythonCommand, s.toolkitPath, ['set', id, 'status=publish_failed', `error=${msg.slice(0, 300)}`]);
+        this.agents.post(publisher, { kind: 'notice', tone: 'error', text: `Couldn't schedule ${id} in Buffer: ${msg}` });
+        this.onEvent({ type: 'failed', id, title: m.title ?? id, text: `Couldn't schedule ${id} in Buffer: ${msg}` });
+      }
     } finally {
       publishing = false;
       this.agents.setExternal(publisher, undefined);

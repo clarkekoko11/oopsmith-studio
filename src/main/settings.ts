@@ -65,6 +65,8 @@ function defaults(): Stored {
     closeToTray: true,
     startWithWindows: false,
     runAllTeams: true,
+    bufferLimit: 10,
+    runwayDays: 14,
   };
 }
 
