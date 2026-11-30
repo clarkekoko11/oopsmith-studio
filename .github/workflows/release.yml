@@ -10,6 +10,13 @@ on:
 permissions:
   contents: write
 
+# One release build at a time: pressing "Run workflow" several times used to start parallel builds that raced to upload
+# the same installer (one failed with "already_exists", and the installer and latest.yml could come from different
+# builds, which breaks the app's update check). Extra runs now wait, then skip a version that's already published.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -21,8 +28,19 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Already published?
+        id: done
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver="$(node -p "require('./package.json').version")"
+          if gh release view "v$ver" --json assets -q '.assets[].name' 2>/dev/null | grep -qx latest.yml; then
+            echo "v$ver is already published with its installer: nothing to do. Bump the version in package.json for a new release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Tag this version (when started by hand)
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && steps.done.outputs.skip != 'true'
         shell: bash
         run: |
           v="v$(node -p "require('./package.json').version")"
@@ -30,6 +48,7 @@ jobs:
             git tag "$v" && git push origin "$v"
           fi
       - name: Create the GitHub release first
+        if: steps.done.outputs.skip != 'true'
         # electron-builder uploads the installer, blockmap and latest.yml in parallel; if the release doesn't exist
         # yet, each upload can create its own copy (that happened with v0.7.0 and broke "Check for updates").
         shell: bash
@@ -39,9 +58,13 @@ jobs:
           ver="$(node -p "require('./package.json').version")"
           gh release view "v$ver" >/dev/null 2>&1 || gh release create "v$ver" --title "$ver" --notes "Oopsmith Studio $ver" --verify-tag
       - run: npm ci
+        if: steps.done.outputs.skip != 'true'
       - run: npm run typecheck
+        if: steps.done.outputs.skip != 'true'
       - run: node scripts/build.mjs
+        if: steps.done.outputs.skip != 'true'
       - name: Build installer and publish the release
+        if: steps.done.outputs.skip != 'true'
         run: npx electron-builder --win --x64 --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
