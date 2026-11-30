@@ -8,7 +8,7 @@ import { BACKLOG_LOW, BACKLOG_TARGET, readyCards } from './backlog';
 import { fileShort, filedVideo, planEntry, setPosted } from './weeks';
 import { commitAndPush } from './git';
 import { createShortPost, postStatus } from './buffer';
-import { checkPublic, hostVideo } from './media';
+import { checkPublic, fitForHost, hostVideo, removeHosted } from './media';
 import { getSecret } from './secrets';
 import { uploadBusy, uploadShort, youtubeStatus, youtubeVideoStatus } from './youtube';
 import { dayKey, describeSlot, nextSlot } from './schedule';
@@ -348,7 +348,16 @@ export class Pipeline {
     this.uploadNow.delete(id);
     try {
       const secret = getSecret(s.mediaHost === 'r2' ? 'r2Secret' : 'cloudinarySecret') ?? '';
-      const url = await hostVideo(s, secret, video, `oopsmith/${id}_v${m.version ?? 1}.mp4`);
+      // Cloudinary's free plan caps videos at 100 MB: shrink a copy first if this one is bigger
+      const fit = await fitForHost(s, video);
+      if (fit.shrunk) this.agents.post(publisher, { kind: 'notice', text: `${id} was over 100 MB, so a smaller copy goes to Cloudinary (your original is unchanged).` });
+      let url: string;
+      try {
+        this.agents.setExternal(publisher, `${id} · uploading video`);
+        url = await hostVideo(s, secret, fit.path, `oopsmith/${id}_v${m.version ?? 1}.mp4`);
+      } finally {
+        if (fit.shrunk) { try { unlinkSync(fit.path); } catch { /* temp file */ } }
+      }
       if (!(await checkPublic(url))) throw new Error(`The video isn't publicly reachable at ${url}. Buffer needs a public link: check the host's public access settings.`);
       this.agents.setExternal(publisher, `${id} · scheduling in Buffer`);
       const description = `${meta.description ?? ''}`.trim();
@@ -488,6 +497,7 @@ export class Pipeline {
           await commitAndPush(s.toolkitPath, ['shorts/registry.json', 'SHORTS.md'], `${m.id}: published`);
           this.agents.post('publisher', { kind: 'notice', text: `${m.id} went live on YouTube.` });
           this.onEvent({ type: 'published', id: m.id, title: m.title ?? m.id, text: `${m.id} went live on YouTube.` });
+          await this.cleanUpHosted(m);
           this.onChange();
         } else if (st.status === 'error') {
           await shortsCmd(s.pythonCommand, s.toolkitPath, ['set', m.id, 'status=publish_failed', `error=${(st.error ?? 'Buffer reported an error').slice(0, 300)}`]);
@@ -495,6 +505,26 @@ export class Pipeline {
           this.onChange();
         }
       } catch { /* try again next time */ }
+    }
+  }
+
+  /**
+   * Buffer has posted it, so the copy on Cloudinary / R2 isn't needed any more: delete it to keep the free storage
+   * from filling up. Your own video file stays on this PC. A failure is only a note; the next post tries again.
+   */
+  private async cleanUpHosted(m: Reg['shorts'][string]) {
+    if (!m.media_url) return;
+    const s = this.settings();
+    const host = /cloudinary/.test(m.media_url) ? 'cloudinary' : 'r2';
+    const secret = getSecret(host === 'r2' ? 'r2Secret' : 'cloudinarySecret') ?? '';
+    try {
+      if (await removeHosted(s, secret, m.media_url)) {
+        await shortsCmd(s.pythonCommand, s.toolkitPath, ['set', m.id, 'media_url=']);
+        await commitAndPush(s.toolkitPath, ['shorts/registry.json', 'SHORTS.md'], `${m.id}: hosted copy deleted`);
+        this.agents.post('publisher', { kind: 'notice', text: `${m.id}'s copy on ${host === 'r2' ? 'Cloudflare R2' : 'Cloudinary'} is deleted now that it's posted.` });
+      }
+    } catch (e) {
+      this.agents.post('publisher', { kind: 'notice', tone: 'warn', text: `${m.id} is posted, but its copy on ${host === 'r2' ? 'R2' : 'Cloudinary'} couldn't be deleted: ${(e as Error).message}. You can delete it there by hand.` });
     }
   }
 
