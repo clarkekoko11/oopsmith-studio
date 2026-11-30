@@ -553,6 +553,11 @@ export class Pipeline {
       this.agents.post(editor, { kind: 'notice', text: `${id} is rendered in ${fmtDuration(Date.now() - t0)} and goes to Hawk for review.` });
       if (r.file) this.agents.post(editor, { kind: 'media', path: r.file, source: 'video' });
       await shortsCmd(s.pythonCommand, s.toolkitPath, ['set', id, 'status=in_review']);
+    } else if (this.attempt('rerender', `${id}v${this.registry()?.shorts[id]?.version ?? 1}`, 1)) {
+      // a first failure is often a one-off (the same Short renders fine again with no changes): try once more
+      // before sending it back to Cutter, who would otherwise spend a whole job looking for a cause
+      this.agents.post(editor, { kind: 'notice', tone: 'warn', text: `Render of ${id} failed (${r.message}). Trying it once more before asking Cutter.` });
+      await shortsCmd(s.pythonCommand, s.toolkitPath, ['set', id, 'status=ready_to_render']);
     } else {
       this.agents.post(editor, { kind: 'notice', tone: 'error', text: `Render of ${id} failed: ${r.message}` });
     }

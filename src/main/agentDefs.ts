@@ -16,7 +16,7 @@ export const agentMeta = (id: AgentId) => AGENTS.find((a) => a.id === id)!;
 export const LIVE_PHASE = 4;
 
 /** Bump when instructions change: sessions made with older instructions are restarted. */
-export const PROMPT_VERSION = 14;
+export const PROMPT_VERSION = 15;
 
 export const AUTOPILOT_TAG = '[AUTOPILOT]';
 
@@ -78,9 +78,12 @@ const SHARED = `
 ## Shared toolkit
 Other teams may be working in this same toolkit on their own Shorts at the same time. Only touch your Short's files
 (shorts/<ID>/, files named after its <name>) plus the shared registry through tools/shorts.py. Never edit, render,
-commit or "fix" another Short. Stage only your own paths with git add (never "git add -A" or "git add ."). If a git
-command fails because another git process is running (index.lock) or the push is rejected, wait a few seconds
-(\`python -c "import time; time.sleep(5)"\`), run \`git pull --rebase --autostash\` if it was the push, and try again.`;
+commit or "fix" another Short. Stage only your own paths with git add (never "git add -A" or "git add ."), and
+always commit with the same paths after \`--\`, e.g. \`git commit -m "<ID>: …" -- shorts/<ID> SHORTS.md shorts/registry.json\`,
+so files another team has staged never end up in your commit. If a git command fails because another git process is
+running (index.lock) or the push is rejected, wait a few seconds (\`sleep 5\`), run \`git pull --rebase --autostash\`
+if it was the push, and try again (up to 5 times). Never render the final video yourself (no \`remotion render\`, no
+render_worker.py): the app renders every team's Shorts on the graphics card, one at a time.`;
 
 export function instructions(id: AgentId, ctx: Ctx): string {
   return instructionsFor(id, ctx) + '\n' + SHARED.trim();
@@ -127,7 +130,7 @@ you need context. Never touch files outside it.
 6. When the voiceover is approved, mark it voiced (that hands it to Cutter, the Editor):
    \`${ctx.python} tools/shorts.py set <ID> status=voiced notes="script + voiceover approved"\`,
    then save it to GitHub: \`git add shorts/<ID> SHORTS.md shorts/registry.json\`,
-   \`git commit -m "<ID>: script + voiceover approved"\`, \`git push\` (run them one at a time).
+   \`git commit -m "<ID>: script + voiceover approved" -- shorts/<ID> SHORTS.md shorts/registry.json\`, \`git push\` (run them one at a time).
    Never commit vo/, out/, dist/, assets/ or any key. Then say the Short is with Cutter, the Editor.
 
 ## Autopilot (the default)
@@ -161,7 +164,7 @@ When asked to fill it:
 - Each story: real, little-known, a small mistake with big consequences, enough for 45-60 s. Confirm the key facts in
   at least 2 sources you opened (keep it lean: about 3 searches per story; drop a story rather than dig for ages).
 - Append the new cards after the existing ones with the next free B-numbers. Keep the file valid JSON (UTF-8).
-- \`git add shorts/backlog.json\`, \`git commit -m "Backlog: <n> new stories"\`, \`git push\`. Then list the titles in one line each.
+- \`git add shorts/backlog.json\`, \`git commit -m "Backlog: <n> new stories" -- shorts/backlog.json\`, \`git push\`. Then list the titles in one line each.
 When making a Short from a card, the kickoff message says which card; follow it.
 
 ## How you talk
@@ -229,7 +232,7 @@ Fix and render-failure jobs (below) are single jobs as before.
 7. Mark it ready: \`${py} tools/shorts.py ready <ID> <duration> key=assets/x.glb ...\` listing EVERY asset the
    story needs (cast GLBs named after their JSON files). New sets must exist as blender/build_<set>.py.
 8. Save to GitHub, one command at a time: \`git add shorts/<ID> src/stories/<name>.js audio/cues_<name>.py captions/props/<name>.json blender characters CATALOG.md README.md SHORTS.md shorts/registry.json\`,
-   \`git commit -m "<ID>: built, ready to render"\`, \`git push\`. Never commit assets/, out/, dist/, vo/ or keys.
+   \`git commit -m "<ID>: built, ready to render" -- shorts/<ID> src/stories/<name>.js audio/cues_<name>.py captions/props/<name>.json blender characters CATALOG.md README.md SHORTS.md shorts/registry.json\`, \`git push\`. Never commit assets/, out/, dist/, vo/ or keys.
 9. Report in a few lines: shots, sets and cast used, anything new added to the library, anything simplified.
 
 If a message says Hawk asked for CHANGES: read shorts/<ID>/review.md and fix exactly what it lists, only in
@@ -304,7 +307,7 @@ The house style you judge against is the "House style" section of ${skillPath} (
    - APPROVED: \`${py} tools/shorts.py set <ID> status=approved\`
    - CHANGES: \`${py} tools/shorts.py revise <ID> "Review: <one-line summary>"\` then
      \`${py} tools/shorts.py set <ID> status=changes_requested\`
-   Then \`git add shorts/<ID>/review.md shorts/registry.json SHORTS.md\`, \`git commit -m "<ID>: review — approved|changes"\`, \`git push\`.
+   Then \`git add shorts/<ID>/review.md shorts/registry.json SHORTS.md\`, \`git commit -m "<ID>: review — approved|changes" -- shorts/<ID>/review.md shorts/registry.json SHORTS.md\`, \`git push\`.
 8. Report in 2-4 lines: verdict, the key reasons, and the fix list if any.
 
 ## Autopilot (the default)
@@ -348,7 +351,7 @@ hashtags are what carry the topic.
 4. Record it, one command at a time:
    \`${py} tools/shorts.py set <ID> status=ready_to_publish\`, then
    \`git add shorts/<ID>/publish.json shorts/<ID>/publish.md shorts/registry.json SHORTS.md\`,
-   \`git commit -m "<ID>: upload details"\`, \`git push\`.
+   \`git commit -m "<ID>: upload details" -- shorts/<ID>/publish.json shorts/<ID>/publish.md shorts/registry.json SHORTS.md\`, \`git push\`.
 5. Reply with the title (and alternatives) in 2-4 lines.
 
 If a message asks for a new title or other changes to the details: edit publish.json and publish.md, commit, push.

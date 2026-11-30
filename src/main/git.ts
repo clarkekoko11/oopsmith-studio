@@ -87,6 +87,16 @@ function serial<T>(dir: string, job: () => Promise<T>): Promise<T> {
   queues.set(k, next);
   return next;
 }
+/** Resolves once the app has no git job queued for this folder (agents wait for it before their own git commands). */
+export async function gitIdle(dir: string): Promise<void> {
+  const k = dir.toLowerCase();
+  for (let i = 0; i < 20; i++) {
+    const q = queues.get(k);
+    if (!q) return;
+    await q.catch(() => {});
+    if (queues.get(k) === q) return;
+  }
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** An agent's git command can hold .git/index.lock for a moment: wait and try again. */
 async function gitRetry(args: string[], dir: string) {

@@ -5,7 +5,9 @@ import { join, resolve } from 'node:path';
 import type { SDKUserMessage, SDKMessage, Query } from '@anthropic-ai/claude-agent-sdk';
 import { crewNames, MAIN_TEAM, renameCrew, type AgentEvent, type AgentId, type AgentInfo, type AgentStatus, type ChatItem, type TeamId, type UsageState } from '../shared/types';
 import { AGENTS, AUTOPILOT_TAG, agentMeta, instructions, LIVE_PHASE, PROMPT_VERSION } from './agentDefs';
+import { gitIdle } from './git';
 import { decide, describeTool, inside } from './permissions';
+import { outputDir, renderBusy } from './render';
 import { profileEnv, teamProfile } from './profiles';
 import { agentEnv, claudeExecutable, loadSdk } from './sdk';
 import { getGeminiKey } from './settings';
@@ -231,8 +233,16 @@ class AgentSession {
         pathToClaudeCodeExecutable: claudeExecutable(),
         env: agentEnv({ ...profileEnv(teamProfile(this.team)), GEMINI_API_KEY: this.id === 'script-writer' ? getGeminiKey() : undefined, PYTHONIOENCODING: 'utf-8' }),
         canUseTool: async (tool, input) => {
-          const d = decide(tool, input, root, this.id);
-          if (d.kind === 'allow') return { behavior: 'allow', updatedInput: input };
+          const now = this.settings();
+          const d = decide(tool, input, root, this.id, {
+            extraRoots: [outputDir(root), now.weeksDir, now.renderDir].filter(Boolean),
+            rendering: renderBusy(),
+          });
+          if (d.kind === 'allow') {
+            // another team's (or the app's) git job in this same folder: let it finish first
+            if ((tool === 'Bash' || tool === 'PowerShell') && /\bgit\b/.test(String(input.command ?? ''))) await gitIdle(root);
+            return { behavior: 'allow', updatedInput: input };
+          }
           if (d.kind === 'deny') {
             this.notice(`Blocked: ${d.why}`, 'warn');
             return { behavior: 'deny', message: d.why };
