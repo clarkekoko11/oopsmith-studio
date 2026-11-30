@@ -683,7 +683,17 @@ $('#recheck').addEventListener('click', async () => {
 });
 
 // ---------------- pipeline board
-let boardRows: ShortRow[] = [];
+/** one Short on the review screen, with the team that makes it */
+type ReviewRow = ShortRow & { team: TeamId };
+const rowsBy = new Map<TeamId, ShortRow[]>();
+/** what the review list shows: every team's Shorts (newest first), or one team's */
+let boardRows: ReviewRow[] = [];
+let reviewFilter: TeamId | 'all' = 'all';
+function collectRows() {
+  const all: ReviewRow[] = [];
+  for (const t of teams) for (const r of rowsBy.get(t.id) ?? []) all.push({ ...r, team: t.id });
+  boardRows = all.filter((r) => reviewFilter === 'all' || r.team === reviewFilter).sort((a, b) => b.id.localeCompare(a.id));
+}
 /** Refresh one team's board (or all of them). */
 async function loadBoard(team?: TeamId) {
   for (const t of team ? [team] : teams.map((x) => x.id)) {
@@ -694,10 +704,8 @@ async function loadBoard(team?: TeamId) {
     office.setReviewVideo(t, latest?.file ? await api.fileUrl(t, latest.file, 'video') : null);
     postedBy.set(t, rows.filter((r) => /^(published|published_manual)$/.test(r.status)).length);
     void api.getBacklog(t).then((cards) => { office.setCork(t, cards); if (t === active && !$('#backlog').hidden) renderCards(cards); });
-    if (t === active) {
-      boardRows = rows;
-      if (!$('#review').hidden) renderReviewList();
-    }
+    rowsBy.set(t, rows);
+    if (!$('#review').hidden) { collectRows(); renderReviewList(); }
   }
   office.setMilestones([...postedBy.values()].reduce((a, b) => a + b, 0));
   void api.getPlan().then(showPlan);
@@ -706,6 +714,8 @@ const postedBy = new Map<TeamId, number>();
 
 // ---------------- review screen
 let reviewing: string | null = null;
+let reviewTeam: TeamId = MAIN_TEAM;
+const teamDot = (team: TeamId) => TEAM_ACCENTS[Math.max(0, teams.findIndex((t) => t.id === team)) % TEAM_ACCENTS.length];
 const fmt = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 /** this team's crew names (each team has its own) */
 const nameOf = (agent: string, team: TeamId = active) => teamAgents(team).find((a) => a.id === agent)?.name ?? crewNames(teams.find((t) => t.id === team)?.crew)[agent as AgentId];
@@ -718,13 +728,13 @@ function fmtTime(ms: number): string {
   if (h < 48) return r ? `${h} h ${r} min` : `${h} h`;
   return `${Math.floor(h / 24)} d ${h % 24} h`;
 }
-function usageTable(byAgent: Partial<Record<string, TokenCount>>, total: TokenCount, renderMs?: number): string {
+function usageTable(byAgent: Partial<Record<string, TokenCount>>, total: TokenCount, renderMs?: number, team: TeamId = active): string {
   const row = (name: string, t: TokenCount) =>
     `<tr><td>${name}</td><td>${t.ms ? fmtTime(t.ms) : '–'}</td><td>${fmt(t.input + t.output + t.cacheRead + t.cacheWrite)}</td><td>${fmt(t.output)}</td><td>${fmt(t.cacheRead)}</td><td>${t.steps}</td></tr>`;
   const render = renderMs ? `<tr><td>Rendering (graphics card)</td><td>${fmtTime(renderMs)}</td><td>–</td><td>–</td><td>–</td><td>–</td></tr>` : '';
   const all = { ...total, ms: (total.ms ?? 0) + (renderMs ?? 0) };
   return `<table class="usage-table"><tr><th>Desk</th><th>Time</th><th>Total</th><th>Written</th><th>From cache</th><th>Steps</th></tr>${Object.entries(byAgent)
-    .map(([k, t]) => row(nameOf(k) ?? k, t!))
+    .map(([k, t]) => row(nameOf(k, team) ?? k, t!))
     .join('')}${render}${row('All', all)}</table><p class="muted small">Time is how long each desk worked on it, every version included. Between jobs a Short also waits its turn (other Shorts, renders, your review), so start to finish is longer.</p>`;
 }
 /** status -> friendly label + colour group */
@@ -748,15 +758,17 @@ function renderReviewList() {
   for (const r of boardRows) {
     const li = document.createElement('li');
     li.className = r.id === reviewing ? 'on' : '';
-    li.innerHTML = `<span class="id"></span><span class="pill sm"></span><span class="t"></span>`;
+    li.innerHTML = `<span class="id"></span><span class="pill sm"></span><span class="t"></span>${teams.length > 1 && reviewFilter === 'all' ? '<span class="team"></span>' : ''}`;
+    const tg = li.querySelector('.team') as HTMLElement | null;
+    if (tg) { tg.textContent = teamName(r.team); tg.style.setProperty('--team', teamDot(r.team)); }
     li.querySelector('.id')!.textContent = `${r.id} · v${r.version}`;
     setPill(li.querySelector('.pill') as HTMLElement, r.status);
     li.querySelector('.t')!.textContent = r.title;
     li.title = [r.madeMs ? `${r.made ? 'made in' : 'in the works for'} ${fmtTime(r.madeMs)}` : '', r.tokens ? `${fmt(r.tokens)} tokens` : ''].filter(Boolean).join(' · ');
-    li.onclick = () => void showReview(r.id);
+    li.onclick = () => void showReview(r.id, r.team);
     ul.appendChild(li);
   }
-  if (!boardRows.length) ul.innerHTML = '<li class="none">No Shorts yet.</li>';
+  if (!boardRows.length) ul.innerHTML = `<li class="none">No Shorts yet${reviewFilter === 'all' ? '' : ` for ${teamName(reviewFilter)}`}.</li>`;
 }
 // tabs on the review screen
 let rvTab = 'review';
@@ -766,12 +778,16 @@ function showTab(t: string) {
   document.querySelectorAll<HTMLElement>('.rv-body [data-pane]').forEach((p) => (p.hidden = p.dataset.pane !== t));
 }
 document.querySelectorAll<HTMLButtonElement>('#rvTabs button').forEach((b) => (b.onclick = () => showTab(b.dataset.tab!)));
-async function showReview(id: string) {
+async function showReview(id: string, team?: TeamId) {
   reviewing = id;
+  reviewTeam = team ?? boardRows.find((r) => r.id === id)?.team ?? reviewTeam;
   renderReviewList();
-  const info = await api.getReview(active, id);
-  const row = boardRows.find((r) => r.id === id);
-  $('#rvId').textContent = `${id}${row ? ` · v${row.version}` : ''}${teams.length > 1 ? ` · ${teamName(active)}` : ''}`;
+  const info = await api.getReview(reviewTeam, id);
+  const row = boardRows.find((r) => r.id === id && r.team === reviewTeam);
+  $('#rvId').textContent = `${id}${row ? ` · v${row.version}` : ''}${teams.length > 1 ? ` · ${teamName(reviewTeam)}` : ''}`;
+  // this Short's team has its own crew names
+  ($('#rvTabs [data-tab="review"]') as HTMLElement).textContent = `${nameOf('reviewer', reviewTeam)}'s review`;
+  ($('#reviewNotes') as HTMLTextAreaElement).placeholder = `Notes for ${nameOf('editor', reviewTeam)} (needed to request changes)`;
   $('#rvTitle').textContent = row?.title ?? id;
   setPill($('#rvStatus'), info.status);
   const v = $('#reviewVideo') as HTMLVideoElement;
@@ -815,9 +831,9 @@ async function showReview(id: string) {
   const d = info.publishAt ? new Date(info.publishAt) : new Date();
   pa.value = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   // drop the review's own "# RS-0003 v1 review — APPROVED" heading: the header above already says it
-  $('#reviewText').innerHTML = info.review ? renderMarkdown(info.review.replace(/^#\s+[^\n]*\n+/, '')) : `<p class="muted">${nameOf('reviewer')} hasn't reviewed this one yet.</p>`;
+  $('#reviewText').innerHTML = info.review ? renderMarkdown(info.review.replace(/^#\s+[^\n]*\n+/, '')) : `<p class="muted">${nameOf('reviewer', reviewTeam)} hasn't reviewed this one yet.</p>`;
   $('#publishText').innerHTML = info.publish ? renderMarkdown(info.publish.replace(/^#\s+[^\n]*\n+/, '')) : '';
-  $('#reviewUsage').innerHTML = info.usage ? usageTable(info.usage.byAgent, info.usage.total, info.usage.renderMs) : '<p class="muted">No time or token data for this Short yet.</p>';
+  $('#reviewUsage').innerHTML = info.usage ? usageTable(info.usage.byAgent, info.usage.total, info.usage.renderMs, reviewTeam) : '<p class="muted">No time or token data for this Short yet.</p>';
   // how long it took: start (first job) to ready to post; the desks' own working time beside it
   const u = info.usage, mk = $('#rvMade');
   mk.hidden = !u?.startedAt;
@@ -828,21 +844,39 @@ async function showReview(id: string) {
   }
   $('#reviewMsg').textContent = '';
 }
-async function openReview() {
+/** Opens the review screen with every team's Shorts. From a team's screen in the office, that team's newest is picked. */
+async function openReview(fromTeam?: TeamId) {
   $('#review').hidden = false;
   office.inputEnabled = false;
-  boardRows = await api.listShorts(active);
-  $('#reviewTitle').textContent = teams.length > 1 ? teamName(active) : 'Review';
+  await Promise.all(teams.map(async (t) => rowsBy.set(t.id, await api.listShorts(t.id))));
+  $('#reviewTitle').textContent = 'Review';
+  const sel = $('#reviewTeam') as HTMLSelectElement;
+  sel.innerHTML = `<option value="all">All teams</option>${teams.map((t) => `<option value="${t.id}"></option>`).join('')}`;
+  teams.forEach((t, i) => { sel.options[i + 1].textContent = teamName(t.id); });
+  if (reviewFilter !== 'all' && !teams.some((t) => t.id === reviewFilter)) reviewFilter = 'all';
+  sel.value = reviewFilter;
+  $('#reviewTeamBox').hidden = teams.length < 2;
+  collectRows();
   renderReviewList();
-  const first = boardRows.find((r) => r.file) ?? boardRows[0];
-  if (first) await showReview(reviewing && boardRows.some((r) => r.id === reviewing) ? reviewing : first.id);
+  const keep = reviewing ? boardRows.find((r) => r.id === reviewing && r.team === reviewTeam) : undefined;
+  const pick = (fromTeam && (boardRows.find((r) => r.team === fromTeam && r.file) ?? boardRows.find((r) => r.team === fromTeam)))
+    ?? keep ?? boardRows.find((r) => r.file) ?? boardRows[0];
+  if (pick) await showReview(pick.id, pick.team);
 }
+$('#reviewTeam').addEventListener('change', async (e) => {
+  reviewFilter = (e.target as HTMLSelectElement).value as TeamId | 'all';
+  collectRows();
+  renderReviewList();
+  const still = boardRows.find((r) => r.id === reviewing && r.team === reviewTeam);
+  const pick = still ?? boardRows.find((r) => r.file) ?? boardRows[0];
+  if (pick && pick !== still) await showReview(pick.id, pick.team);
+});
 function closeReview() {
   $('#review').hidden = true;
   ($('#reviewVideo') as HTMLVideoElement).pause();
   office.inputEnabled = !open;
 }
-office.onScreen = (team) => { setActive(team); void openReview(); };
+office.onScreen = (team) => { setActive(team); void openReview(team); };
 $('#reviewBtn').addEventListener('click', () => void openReview());
 $('#closeReview').addEventListener('click', closeReview);
 $('#review').addEventListener('click', (e) => { if (e.target === $('#review')) closeReview(); });
@@ -850,35 +884,35 @@ async function decide(approve: boolean) {
   if (!reviewing) return;
   const notes = ($('#reviewNotes') as HTMLTextAreaElement).value;
   $('#reviewMsg').textContent = 'Saving…';
-  const r = await api.decideReview(active, reviewing, approve, notes);
+  const r = await api.decideReview(reviewTeam, reviewing, approve, notes);
   $('#reviewMsg').textContent = r.message;
   if (r.ok) ($('#reviewNotes') as HTMLTextAreaElement).value = '';
   await loadBoard();
-  await showReview(reviewing);
+  await showReview(reviewing, reviewTeam);
 }
 $('#markPosted').addEventListener('click', async () => {
   if (!reviewing) return;
   const v = ($('#postedAt') as HTMLInputElement).value;
-  $('#reviewMsg').textContent = await api.markPosted(active, reviewing, v ? new Date(v).toISOString() : null);
+  $('#reviewMsg').textContent = await api.markPosted(reviewTeam, reviewing, v ? new Date(v).toISOString() : null);
   await loadBoard();
-  await showReview(reviewing);
+  await showReview(reviewing, reviewTeam);
 });
 $('#unmarkPosted').addEventListener('click', async () => {
   if (!reviewing) return;
-  $('#reviewMsg').textContent = await api.unmarkPosted(active, reviewing);
+  $('#reviewMsg').textContent = await api.unmarkPosted(reviewTeam, reviewing);
   await loadBoard();
-  await showReview(reviewing);
+  await showReview(reviewing, reviewTeam);
 });
 $('#uploadBtn').addEventListener('click', async () => {
   if (!reviewing) return;
-  const r = await api.uploadNow(active, reviewing);
+  const r = await api.uploadNow(reviewTeam, reviewing);
   $('#reviewMsg').textContent = r.message;
-  await showReview(reviewing);
+  await showReview(reviewing, reviewTeam);
 });
 $('#sendOnBtn').addEventListener('click', async () => {
   if (!reviewing) return;
-  $('#reviewMsg').textContent = await api.sendOn(active, reviewing);
-  await showReview(reviewing);
+  $('#reviewMsg').textContent = await api.sendOn(reviewTeam, reviewing);
+  await showReview(reviewing, reviewTeam);
 });
 let blockedMsg: string | null = null;
 const blocked = new Map<TeamId, string>();
@@ -936,8 +970,6 @@ function setActive(team: TeamId) {
   chip.style.setProperty('--team', TEAM_ACCENTS[i % TEAM_ACCENTS.length]);
   updateRunButton();
   if (changed) {
-    reviewing = null;
-    void api.listShorts(team).then((r) => (boardRows = r));
     showUsage(usageBy.get(teamProfileOf(team)));
     void updateBanner();
   }

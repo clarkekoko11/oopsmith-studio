@@ -116,7 +116,12 @@ export function mockApi(): StudioApi {
     cloneToolkit: async () => ({ ok: true, message: 'Cloned (preview).' }),
     syncToolkit: async () => ({ ok: true, message: 'Toolkit is up to date.' }),
     onToolkit: () => () => {},
-    listShorts: async () => [{ id: 'RS-0003', title: 'The Gimli Glider', status: 'approved', version: 1, tokens: 2133000, file: 'RS-0003_gimli_v1.mp4', madeMs: 11_400_000, made: true }, { id: 'RS-0001', title: 'This 10-Foot Lake Swallowed a 15-Story Oil Rig', status: 'delivered', version: 2 }],
+    // each team has its own Shorts (the review screen shows every team's)
+    listShorts: async (team: TeamId) => team === 'main'
+      ? [{ id: 'RS-0003', title: 'The Gimli Glider', status: 'approved', version: 1, tokens: 2133000, file: 'RS-0003_gimli_v1.mp4', madeMs: 11_400_000, made: true }, { id: 'RS-0001', title: 'This 10-Foot Lake Swallowed a 15-Story Oil Rig', status: 'delivered', version: 2 }]
+      : team === 'team-2'
+        ? [{ id: 'RS-0004', title: 'How 1.3 Millimeters Blurred a 1.5 Billion Dollar Telescope', status: 'ready_to_render', version: 1 }]
+        : [{ id: 'RS-0005', title: 'The Unread Note That Opened the Berlin Wall', status: 'in_review', version: 1, file: 'RS-0005_v1.mp4' }],
     fileUrl: async () => null,
     setupRendering: async () => ({ ok: true, message: 'Rendering is set up (preview).' }),
     onSetup: () => () => {},
